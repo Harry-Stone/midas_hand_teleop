@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from pathlib import Path
 import time
 
 import cv2
@@ -13,7 +15,7 @@ from midas_hand_retargeter.tuning import DEFAULT_TUNING, RetargeterTuning
 
 from .backends import HardwareBackend, MujocoBackend, PrintBackend
 from .detector import MediaPipeHandDetector
-from .pipeline import MidasTeleopPipeline
+from .pipeline import BimanualTeleopPipeline, MidasTeleopPipeline
 
 
 DEFAULT_BACKEND = "hardware"
@@ -29,11 +31,13 @@ DEFAULT_LOCK_INPUT_HAND = False
 DEFAULT_SHOW = True
 
 
-def _build_backend(args):
+def _build_backend(args, side):
+    paired = args.hand_type == "Both"
     if args.backend == "print":
-        return PrintBackend()
+        return PrintBackend(side=side, paired=paired)
     if args.backend == "mujoco":
         return MujocoBackend(
+            side=side,
             xml_path=args.mujoco_xml,
             mujoco_repo=args.mujoco_repo,
             render=args.mujoco_viewer,
@@ -41,9 +45,11 @@ def _build_backend(args):
         )
     if args.backend == "hardware":
         return HardwareBackend(
+            side=side,
+            paired=paired,
             configure=args.configure_hardware,
-            config_path=args.hardware_config,
-            port=args.hardware_port,
+            config_path=args.configs[side],
+            port=args.ports[side],
             baudrate=args.hardware_baudrate,
             current_limit_ma=args.hardware_current_limit,
             command_scale=args.hardware_command_scale,
@@ -61,12 +67,13 @@ def _compact_joint_values(values: dict[str, float]) -> dict[str, float]:
     }
 
 
-def main() -> None:
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run MIDAS webcam teleop.")
     parser.add_argument("--camera", default=0, help="OpenCV camera index or video path.")
     parser.add_argument(
         "--hand-type",
-        choices=["Right", "Left"],
+        type=str.title,
+        choices=["Right", "Left", "Both"],
         default="Right",
         help="Robot hand type to retarget onto.",
     )
@@ -102,7 +109,7 @@ def main() -> None:
         "--mirror-axis",
         choices=["x", "y", "z", "xy", "xz", "yz", "xyz", "none"],
         default="y",
-        help="MANO-frame axis to mirror when mapping left input to a right robot.",
+        help="MANO-frame axis to mirror for opposite-side input.",
     )
     parser.add_argument(
         "--show",
@@ -120,6 +127,9 @@ def main() -> None:
         default=None,
         help="Optional MediaPipe Tasks hand_landmarker.task path.",
     )
+    for side in ("left", "right"):
+        parser.add_argument(f"--{side}-hardware-port", help=f"{side.title()} bus in Both mode.")
+        parser.add_argument(f"--{side}-hardware-config", help=f"{side.title()} YAML in Both mode.")
     parser.add_argument("--mujoco-repo", default=None)
     parser.add_argument("--mujoco-xml", default=None)
     parser.add_argument("--mujoco-viewer", action="store_true")
@@ -138,11 +148,11 @@ def main() -> None:
     parser.add_argument(
         "--hardware-config",
         default=None,
-        help="Optional midas_hand_api calibration config. Defaults to ~/.midas_hand/config.yaml.",
+        help="Optional midas_hand_api calibration config. Defaults to the selected side’s YAML.",
     )
     parser.add_argument(
         "--hardware-port",
-        default=DEFAULT_HARDWARE_PORT,
+        default=None,
         help="Optional Dynamixel serial port override, for example /dev/ttyUSB0.",
     )
     parser.add_argument(
@@ -221,7 +231,33 @@ def main() -> None:
         help="Print detected handedness and active joint targets while running.",
     )
     parser.set_defaults(lock_input_hand=DEFAULT_LOCK_INPUT_HAND)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.hand_type == "Both":
+        if args.input_hand != "auto" or args.lock_input_hand:
+            parser.error("Both requires automatic input with no single-hand lock")
+        if args.hardware_port or args.hardware_config or args.mujoco_xml:
+            parser.error("Both needs separate hardware options and a two-model --mujoco-repo")
+        args.ports = {"left": args.left_hardware_port, "right": args.right_hardware_port}
+        args.configs = {"left": args.left_hardware_config, "right": args.right_hardware_config}
+    else:
+        if any((args.left_hardware_port, args.right_hardware_port,
+                args.left_hardware_config, args.right_hardware_config)):
+            parser.error("Use --hardware-port and --hardware-config for a single hand")
+        side = args.hand_type.lower()
+        args.ports = {side: args.hardware_port or (DEFAULT_HARDWARE_PORT if side == "right" else None)}
+        args.configs = {side: args.hardware_config}
+    if args.backend == "hardware" and args.hand_type != "Right":
+        from midas_hand_api import HandConfig, default_config_path, validate_ports
+        try:
+            validate_ports(**args.ports)
+            paths = {s: Path(p or default_config_path(s)).expanduser().resolve()
+                     for s, p in args.configs.items()}
+            if len(set(paths.values())) != len(paths):
+                parser.error("Each hand needs a separate calibration file")
+            for side, path in paths.items():
+                HandConfig.load(path, side=side, require_calibrated=True)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     if args.finger_abad_alpha is not None:
         args.finger_smoothing_alpha = args.finger_abad_alpha
     if args.thumb_cmc_alpha is not None:
@@ -234,21 +270,11 @@ def main() -> None:
     if legacy_thumb_gains:
         args.thumb_flexion_gain = max(0.0, sum(legacy_thumb_gains) / len(legacy_thumb_gains))
 
-    camera = int(args.camera) if str(args.camera).isdigit() else args.camera
-    cap = cv2.VideoCapture(camera)
-    if not cap.isOpened():
-        raise OSError(f"Could not open camera/video: {args.camera}")
+    return args
 
-    detector = MediaPipeHandDetector(
-        hand_type=args.hand_type,
-        input_hand_type=args.input_hand,
-        selfie=args.selfie,
-        mirror_input=not args.no_mirror_input,
-        mirror_axis=args.mirror_axis,
-        lock_input_hand=args.lock_input_hand,
-        model_path=args.hand_landmarker_model,
-    )
-    retargeter = MidasHandRetargeter.create(
+
+def _retargeter_options(args):
+    return dict(
         mujoco_repo=args.mujoco_repo,
         scaling_factor=args.scaling_factor,
         coupling_mode=args.coupling_mode,
@@ -263,57 +289,95 @@ def main() -> None:
             thumb_smoothing_alpha=args.thumb_smoothing_alpha,
         ),
     )
-    pipeline = MidasTeleopPipeline(detector=detector, retargeter=retargeter)
-    backend = _build_backend(args)
-    last_debug_print = 0.0
 
-    try:
+
+def run(args) -> None:
+    camera = int(args.camera) if str(args.camera).isdigit() else args.camera
+    with ExitStack() as stack:
+        cap = cv2.VideoCapture(camera)
+        stack.callback(cap.release)
+        if not cap.isOpened():
+            raise OSError(f"Could not open camera/video: {args.camera}")
+        if args.show:
+            stack.callback(cv2.destroyAllWindows)
+        detector = MediaPipeHandDetector(
+            hand_type=args.hand_type,
+            input_hand_type=args.input_hand,
+            selfie=args.selfie,
+            mirror_input=not args.no_mirror_input,
+            mirror_axis=args.mirror_axis,
+            lock_input_hand=args.lock_input_hand,
+            model_path=args.hand_landmarker_model,
+        )
+        stack.callback(detector.close)
+        options = _retargeter_options(args)
+        paired = args.hand_type == "Both"
+        if paired:
+            pair = BimanualTeleopPipeline(detector=detector, **options)
+            pipelines = pair.pipelines
+        else:
+            side = args.hand_type.lower()
+            pipeline = MidasTeleopPipeline(
+                detector=detector, retargeter=MidasHandRetargeter.create(side=side, **options)
+            )
+            pipelines = {side: pipeline}
+
+        backends = {}
+        for side in pipelines:
+            backend = _build_backend(args, side)
+            stack.callback(backend.close)
+            backends[side] = backend
+        if paired and args.backend == "hardware":
+            for backend in backends.values():
+                backend.start()
+
+        last_debug_print = 0.0
         while True:
             ok, bgr = cap.read()
             if not ok:
                 break
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            hand_frame = detector.detect_rgb(rgb)
-            teleop_frame = None
-            if hand_frame is not None:
-                teleop_frame = pipeline.process_landmark_frame(hand_frame)
-                backend.send(teleop_frame.retargeting)
-                if args.debug_targets:
-                    now = time.monotonic()
-                    if now - last_debug_print >= 0.5:
-                        last_debug_print = now
-                        print(
-                            "hand "
-                            f"MP={hand_frame.mediapipe_hand_type} "
-                            f"input={hand_frame.input_hand_type} "
-                            f"robot={hand_frame.robot_hand_type} "
-                            f"mirrored={hand_frame.mirrored}: "
-                            f"{_compact_joint_values(teleop_frame.active_joint_positions)}"
-                        )
+            if paired:
+                frames = pair.process_rgb(rgb)
+            else:
+                frame = pipeline.process_rgb(rgb)
+                frames = {args.hand_type.lower(): frame} if frame is not None else {}
 
+            now = time.monotonic()
+            debug = args.debug_targets and frames and now - last_debug_print >= 0.5
+            for side, backend in backends.items():
+                if side not in frames:
+                    backend.hold()
+                    continue
+                frame = frames[side]
+                backend.send(frame.retargeting)
+                hand = frame.hand_frame
+                if debug:
+                    last_debug_print = now
+                    print(f"hand MP={hand.mediapipe_hand_type} input={hand.input_hand_type} "
+                          f"robot={hand.robot_hand_type} mirrored={hand.mirrored}: "
+                          f"{_compact_joint_values(frame.active_joint_positions)}")
+                if args.show:
+                    detector.draw_landmarks(bgr, hand)
             if args.show:
-                detector.draw_landmarks(bgr, hand_frame)
                 cv2.imshow("midas_hand_teleop", bgr)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
                 if key == ord("c"):
-                    if teleop_frame is None:
+                    if not frames:
                         print("No hand frame available for neutral calibration.")
-                    else:
-                        offsets = pipeline.calibrate_neutral_from_last_frame()
-                        print(
-                            "Captured retargeter neutral offsets: "
-                            f"{_compact_joint_values(offsets)}"
-                        )
+                    for side in frames:
+                        offsets = pipelines[side].calibrate_neutral_from_last_frame()
+                        print(f"Captured {side} neutral offsets: {_compact_joint_values(offsets)}")
                 if key == ord("r"):
-                    pipeline.clear_neutral_offsets()
+                    for pipeline in pipelines.values():
+                        pipeline.clear_neutral_offsets()
                     print("Cleared retargeter neutral offsets.")
+
+
+def main() -> None:
+    try:
+        run(parse_args())
     except KeyboardInterrupt:
         pass
-    finally:
-        backend.close()
-        pipeline.close()
-        cap.release()
-        if args.show:
-            cv2.destroyAllWindows()

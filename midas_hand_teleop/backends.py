@@ -5,16 +5,23 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Protocol
 
 import numpy as np
 
-from midas_hand_retargeter.paths import default_mjcf_path
+from midas_hand_retargeter.paths import default_mjcf_path, normalized_side
 from midas_hand_retargeter.retargeter import RetargetingResult
 
 
+def _check_side(result: RetargetingResult, side: str) -> None:
+    if result.side != side:
+        raise ValueError(f"Cannot send {result.side} targets to the {side} hand")
+
+
 class TeleopBackend(Protocol):
+    def hold(self) -> None:
+        ...
+
     def send(self, result: RetargetingResult) -> None:
         ...
 
@@ -25,11 +32,15 @@ class TeleopBackend(Protocol):
 @dataclass
 class PrintBackend:
     interval_s: float = 0.5
+    side: str = "right"
+    paired: bool = False
 
     def __post_init__(self) -> None:
+        self.side = normalized_side(self.side)
         self._last_print = 0.0
 
     def send(self, result: RetargetingResult) -> None:
+        _check_side(result, self.side)
         now = time.monotonic()
         if now - self._last_print < self.interval_s:
             return
@@ -38,7 +49,10 @@ class PrintBackend:
             name: round(value, 3)
             for name, value in result.active_joint_positions.items()
         }
-        print(compact)
+        print({self.side: compact} if self.paired else compact)
+
+    def hold(self) -> None:
+        pass
 
     def close(self) -> None:
         pass
@@ -50,6 +64,7 @@ class MujocoBackend:
     def __init__(
         self,
         *,
+        side: str = "right",
         xml_path: str | None = None,
         mujoco_repo: str | None = None,
         render: bool = False,
@@ -58,7 +73,9 @@ class MujocoBackend:
         import mujoco
 
         self._mujoco = mujoco
-        self.model = mujoco.MjModel.from_xml_path(str(xml_path or default_mjcf_path(mujoco_repo)))
+        self.side = normalized_side(side)
+        path = xml_path or default_mjcf_path(mujoco_repo, side=self.side)
+        self.model = mujoco.MjModel.from_xml_path(str(path))
         self.data = mujoco.MjData(self.model)
         self.steps_per_frame = int(steps_per_frame)
         self._actuator_id = {
@@ -72,12 +89,16 @@ class MujocoBackend:
             self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
 
     def send(self, result: RetargetingResult) -> None:
+        _check_side(result, self.side)
         for joint_name, value in result.active_joint_positions.items():
             actuator_id = self._actuator_id.get(joint_name)
             if actuator_id is None:
                 continue
             lower, upper = self.model.actuator_ctrlrange[actuator_id]
             self.data.ctrl[actuator_id] = float(np.clip(value, lower, upper))
+        self.hold()
+
+    def hold(self) -> None:
         for _ in range(self.steps_per_frame):
             self._mujoco.mj_step(self.model, self.data)
         if self.viewer is not None:
@@ -116,6 +137,8 @@ class HardwareBackend:
     def __init__(
         self,
         *,
+        side: str = "right",
+        paired: bool = False,
         configure: bool = False,
         autoconnect: bool = True,
         config_path: str | None = None,
@@ -127,20 +150,25 @@ class HardwareBackend:
         update_rate_hz: float = 50.0,
         interpolation_alpha: float = 0.35,
     ):
-        from midas_hand_api import DEFAULT_CONFIG_PATH, HandConfig, MidasHand
+        from midas_hand_api import HandConfig, MidasHand, default_config_path
+
+        self.side = normalized_side(side)
+        self._configure = configure
+        strict = paired or self.side == "left"
+        if not strict and config_path is None and not default_config_path().exists():
+            print("No saved MIDAS config. Using zero calibration for right hand.")
+        config = HandConfig.for_motion(side=self.side, port=port, path=config_path, paired=paired)
 
         self.command_scale = float(command_scale)
         self.max_step_rad = float(max_step_rad)
         self.update_rate_hz = float(update_rate_hz)
         self.interpolation_alpha = float(np.clip(interpolation_alpha, 0.0, 1.0))
         self._lock = threading.Lock()
-        self._closed = False
+        self._stop = threading.Event()
+        self._started = False
         self._loop_error: Exception | None = None
         self._command_thread: threading.Thread | None = None
-        config = self._load_config(HandConfig, DEFAULT_CONFIG_PATH, config_path)
         updates = {}
-        if port is not None:
-            updates["port"] = port
         if baudrate is not None:
             updates["baudrate"] = int(baudrate)
         if current_limit_ma is not None:
@@ -149,64 +177,92 @@ class HardwareBackend:
             config = replace(config, **updates)
 
         self.hand = MidasHand(config=config, autoconnect=autoconnect)
-        if configure:
-            self.hand.configure(enable_torque=False)
-        self._last_command = self._read_start_positions()
-        self._target_command = self._last_command.copy()
+        try:
+            if strict:
+                from midas_hand_api.actuators.control_table import XM335_T323_MODEL_NUMBER
+                expected = {i: XM335_T323_MODEL_NUMBER for i in range(13)}
+                if self.hand.ping() != expected:
+                    raise OSError(f"Expected 13 XM335 motors on {self.side} port {port}")
+                status = self.hand.read_hardware_error_status()
+                if set(status) != set(expected) or any(status.values()):
+                    raise OSError(f"Check {self.side} motor hardware status: {status}")
+            if configure:
+                self.hand.configure(enable_torque=False)
+            if strict:
+                positions = self.hand.read_pos(strict=True)
+                if (positions.shape != (13,) or not np.isfinite(positions).all()
+                        or not np.array_equal(positions, self.hand.clip_positions(positions))):
+                    raise ValueError(f"Check {self.side} calibration and initial joint limits")
+                self._last_command = positions.copy()
+            else:
+                self._last_command = self._read_start_positions()
+            self._target_command = self._last_command.copy()
+            if not paired:
+                self.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def start(self) -> None:
+        """Arm only after both buses have passed startup checks in paired mode."""
+        if self._started or self._stop.is_set():
+            raise RuntimeError("Hardware already started or closed")
         self.hand.set_positions(self._last_command, clip=True)
-        if configure:
+        if self._configure:
             self.hand.enable_torque()
+        self._started = True
         if self.update_rate_hz > 0:
-            self._command_thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._run_command_loop,
-                name="midas-hardware-command-loop",
+                name=f"midas-{self.side}-command-loop",
                 daemon=True,
             )
-            self._command_thread.start()
+            thread.start()
+            self._command_thread = thread
+
+    def _check_running(self) -> None:
+        if self._loop_error is not None:
+            raise RuntimeError(f"{self.side} command loop failed") from self._loop_error
+        if not self._started or self._stop.is_set():
+            raise RuntimeError("Hardware is not running")
 
     def send(self, result: RetargetingResult) -> None:
-        if self._loop_error is not None:
-            raise RuntimeError("Hardware command loop failed") from self._loop_error
-        target = self._prepare_target(result)
-        if self.update_rate_hz <= 0:
-            self._send_interpolated_command(target)
-            return
+        self._check_running()
+        _check_side(result, self.side)
+        target = np.asarray(result.hardware_motor_positions, dtype=np.float64) * self.command_scale
+        if target.shape != (13,) or not np.isfinite(target).all():
+            raise ValueError("Expected 13 finite motor targets")
+        target = self.hand.clip_positions(target)
         with self._lock:
-            self._target_command = target
+            if self.update_rate_hz <= 0:
+                self._send_interpolated_command(target)
+            else:
+                self._target_command = target
+
+    def hold(self) -> None:
+        """Stop interpolation on tracking loss without changing the other hand."""
+        self._check_running()
+        with self._lock:
+            self._target_command = self._last_command.copy()
 
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
+        self._stop.set()
         if self._command_thread is not None:
-            self._command_thread.join(timeout=1.0)
+            self._command_thread.join()
         self.hand.shutdown()
 
-    def _prepare_target(self, result: RetargetingResult) -> np.ndarray:
-        target = np.asarray(result.hardware_motor_positions, dtype=np.float64)
-        target *= self.command_scale
-        return self.hand.clip_positions(target)
-
     def _run_command_loop(self) -> None:
-        period_s = 1.0 / max(self.update_rate_hz, 1e-6)
-        next_tick = time.monotonic()
-        while True:
-            with self._lock:
-                if self._closed:
-                    return
-                target = self._target_command.copy()
+        period_s = 1.0 / self.update_rate_hz
+        while not self._stop.is_set():
+            start = time.monotonic()
             try:
-                self._send_interpolated_command(target)
+                with self._lock:
+                    self._send_interpolated_command(self._target_command)
             except Exception as exc:
                 self._loop_error = exc
-                print(f"Hardware command loop stopped: {exc}")
+                self._stop.set()
                 return
-
-            next_tick += period_s
-            sleep_s = next_tick - time.monotonic()
-            if sleep_s > 0:
-                time.sleep(sleep_s)
-            else:
-                next_tick = time.monotonic()
+            self._stop.wait(max(0.0, period_s - (time.monotonic() - start)))
 
     def _send_interpolated_command(self, target: np.ndarray) -> None:
         delta = target - self._last_command
@@ -217,18 +273,6 @@ class HardwareBackend:
         command = self._last_command + delta
         self.hand.set_positions(command, clip=True)
         self._last_command = command
-
-    @staticmethod
-    def _load_config(HandConfig, default_config_path, config_path: str | None):
-        if config_path is not None:
-            return HandConfig.load(config_path)
-        if Path(default_config_path).exists():
-            return HandConfig.load(default_config_path)
-        print(
-            f"No saved MIDAS hand config at {default_config_path}; "
-            "using default zero calibration. Run homing first for hardware use."
-        )
-        return HandConfig.xm335_t323()
 
     def _read_start_positions(self) -> np.ndarray:
         try:
