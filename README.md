@@ -1,93 +1,92 @@
 # MIDAS Hand Teleop
 
-MediaPipe webcam wrappers for producing MIDAS retargeting inputs. This repo
-does not own the optimizer, MuJoCo model, or hardware API:
+Use one camera with the right robot (default), the left robot, or both.
+The existing no-argument command still selects **right-hand hardware** on
+`/dev/ttyUSB0`. Start with `--backend print` to check routing without motors.
 
-- retargeting: `midas_hand_retargeter`
-- simulation: `midas_hand_mujoco`
-- hardware: `midas_hand_api`
+## Setup
 
-Install the sibling packages during development:
-
-```bash
-pip install -e ../midas_hand_api
-pip install -e ../midas_hand_retargeter
-pip install -e .
-```
-
-By default the console entrypoint uses the current hardware test profile:
-hardware backend, webcam display, debug target printing, `/dev/ttyUSB0`,
-350 mA current limit, 50 Hz interpolated hardware commands, no input-hand lock,
-and `pip_dip_lookup` passive coupling.
-
-Run the hardware teleop profile:
+Use sibling checkouts of [the API](https://github.com/Harry-Stone/midas_hand_api/tree/add-bimanual),
+[the retargeter](https://github.com/Harry-Stone/midas_hand_retargeter/tree/add-bimanual)
+and [the two MuJoCo models](https://github.com/Harry-Stone/midas_hand_mujoco/tree/add-left-hand).
+Run these commands from `midas_hand_teleop`. The default `pip_dip_lookup`
+coupling uses the table in the API even for simulation. CPU Torch suffices.
 
 ```bash
-midas-hand-teleop
+python3 -m venv .venv
+.venv/bin/python -m pip install --config-settings editable_mode=compat -e ../midas_hand_api -e ../midas_hand_retargeter -e ".[mujoco,hardware,dev]"
+source .venv/bin/activate
+python -m pytest -q
 ```
 
-Print retargeted active joint targets from a webcam instead:
+For a ROS 2 Jazzy workspace, run these commands from the workspace root
+after creating the venv there and building the workspace.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+export PYTHONPATH="$PWD/.venv/lib/python3.12/site-packages:$PYTHONPATH"
+```
+
+## Verify routing and simulation
 
 ```bash
 midas-hand-teleop --backend print
+midas-hand-teleop --hand-type Left --input-hand Left --backend print
+midas-hand-teleop --hand-type Both --backend print
+midas-hand-teleop --hand-type Both --backend mujoco --mujoco-viewer
 ```
 
-The MIDAS MuJoCo model is currently a right hand. By default the teleop demo
-accepts either physical hand and mirrors a left-hand input into the right-hand
-robot convention. The webcam overlay shows both the raw MediaPipe handedness
-label and the corrected input hand:
+Use `--mujoco-repo PATH` for an alternate model checkout. In Both mode the demo runs two
+independent MuJoCo models, one viewer per hand. Use `--camera video.mp4`
+and `--no-show` for headless playback without the viewer. MediaPipe Tasks
+downloads `hand_landmarker.task` to `~/.cache/midas_hand_teleop/` on first
+use. Supply `--hand-landmarker-model PATH` for offline use.
+
+Show just your left hand, then just your right, then move each differently.
+Check the overlay's corrected input and robot labels. Use `--selfie` for
+already mirrored video. For a single robot, either physical hand can drive
+it with opposite-side mirroring by default. Use `--input-hand Left` or
+`--input-hand Right` to filter, or `--lock-input-hand` to keep the first side.
+
+In Both mode, `BimanualTeleopPipeline.process_rgb` runs one detection and
+returns frames keyed by `left` and `right`. The corrected label selects the
+robot even when the detection order changes. A missing or duplicated label
+holds that side's last command while the other can keep moving. MediaPipe
+can still misclassify hands, particularly when they overlap. Keep them
+visible and separated. Press `c` to capture independent neutral poses for
+visible hands, `r` to reset neutral offsets and `q` to quit. Neutral poses
+do not replace motor homing.
+
+## Hardware
+
+Follow the API's encoder direction checks and home each hand separately.
+Verify both adapter identities and use stable serial paths. Both hands keep
+IDs 0–12, so plugging the cables into the wrong adapters can swap the hands.
+Keep a power cutoff within reach. Holding a position leaves torque enabled.
+
+After bench checks, substitute the actual adapter paths and start slowly.
 
 ```bash
-midas-hand-teleop --show --backend print --debug-targets
+midas-hand-teleop --backend hardware --hand-type Left --input-hand Left \
+  --hardware-port /dev/serial/by-id/LEFT \
+  --hardware-command-scale 0.3 --hardware-max-step-rad 0.02
+
+midas-hand-teleop --backend hardware --hand-type Both \
+  --left-hardware-port /dev/serial/by-id/LEFT \
+  --right-hardware-port /dev/serial/by-id/RIGHT \
+  --hardware-command-scale 0.3 --hardware-max-step-rad 0.02
 ```
 
-When `--show` is enabled, hold the human hand in the pose that should command
-MIDAS zero and press `c` to capture retargeter neutral calibration. Press `r`
-to clear it. This calibration is applied before print, MuJoCo, or hardware
-output while preserving the robot joint limits on each side of zero.
+The default calibration files are `~/.midas_hand/config_left.yaml` and
+`~/.midas_hand/config.yaml` (legacy right). Override them with
+`--left-hardware-config` and `--right-hardware-config` in Both mode, or
+`--hardware-config` for one hand. Left and paired startup require saved
+calibration, matching motor models, clear hardware status and fresh positions on all 13 motors.
+Both buses must pass before the demo enables torque. Each hand has its own
+50 Hz command loop. The default current setting is 350 mA per motor.
+Quit with `q` or Ctrl+C to shut down both buses.
 
-For an unmirrored OpenCV webcam feed, MediaPipe's raw handedness label is often
-opposite the physical hand. If you mirror the camera image before detection,
-pass `--selfie`.
-
-With newer `mediapipe` wheels, the package uses the MediaPipe Tasks API and
-caches `hand_landmarker.task` at `~/.cache/midas_hand_teleop/` on first run.
-You can also provide the model explicitly:
-
-```bash
-midas-hand-teleop --hand-landmarker-model /path/to/hand_landmarker.task
-```
-
-Send commands to the MIDAS MuJoCo model:
-
-```bash
-midas-hand-teleop --backend mujoco --mujoco-viewer --show --debug-targets
-```
-
-Common live tuning overrides:
-
-```bash
-midas-hand-teleop --backend mujoco --mujoco-viewer --show --debug-targets \
-  --no-lock-input-hand
-```
-
-For persistent defaults, edit `midas_hand_retargeter/tuning.py`.
-Use `--input-hand Left` or `--input-hand Right` if the MediaPipe handedness
-label flips while running. The current default allows auto input handedness to
-switch; pass `--lock-input-hand` to lock onto the first corrected physical hand
-and avoid convention switching jitter.
-
-Send commands to hardware after calibration. The hardware backend runs its own
-fixed-rate command loop, so vision frames update the target while motors receive
-interpolated commands at `--hardware-rate-hz`. Start with a low command scale
-and slow per-tick step, then increase after checking that the signs and limits
-are correct:
-
-Recommended tuned params are now the defaults:
-
-```bash
-midas-hand-teleop
-```
-
-Override any default directly, for example `--hardware-max-step-rad 0.08`,
-`--no-debug-targets`, `--no-show`, or `--coupling-mode fixed_passive`.
+Use `--hardware-rate-hz 0` for synchronous output, `--coupling-mode fixed_passive`
+for fixed passive joints and `--no-debug-targets` to suppress debug output.
+Persistent retargeting defaults live in `midas_hand_retargeter/tuning.py`.
