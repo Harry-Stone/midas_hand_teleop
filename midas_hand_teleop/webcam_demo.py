@@ -249,6 +249,9 @@ def parse_args(argv=None):
     if args.backend == "hardware" and args.hand_type != "Right":
         from midas_hand_api import HandConfig, default_config_path, validate_ports
         try:
+            from midas_hand_api import config as api_config
+            if getattr(api_config, "LEFT_MOUNT", None) != "horns_out_fixed_base_v1":
+                parser.error("Left hardware requires the fixed-base horns-out MIDAS API")
             validate_ports(**args.ports)
             paths = {s: Path(p or default_config_path(s)).expanduser().resolve()
                      for s, p in args.configs.items()}

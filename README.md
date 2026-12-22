@@ -60,6 +60,18 @@ do not replace motor homing.
 
 ## Hardware
 
+The [CAD sweep](https://github.com/Harry-Stone/midas_hand_cad/blob/horns-out-fixed-thumb/README.md#motion-check)
+found palm contact near 2.06 rad of thumb roll and interference in some
+combined poses. Nominal model bounds do not guarantee clearance. Verify
+the usable range with torque off before homing or replaying targets.
+
+Use the fixed-base horns-out API and model together. Rehome the left
+hand with a new calibration tagged `mount: horns_out_fixed_base_v1`.
+Left and Both modes reject the previous left calibration. Commands stay
+in logical coordinates until the API applies the per-ID directions.
+Check inter-digit and palm clearance manually. The command rate and
+per-axis limits do not prevent collisions.
+
 Follow the API's encoder direction checks and home each hand separately.
 Verify both adapter identities and use stable serial paths. Both hands keep
 IDs 0–12, so plugging the cables into the wrong adapters can swap the hands.
@@ -78,7 +90,7 @@ midas-hand-teleop --backend hardware --hand-type Both \
   --hardware-command-scale 0.3 --hardware-max-step-rad 0.02
 ```
 
-The default calibration files are `~/.midas_hand/config_left.yaml` and
+The default calibration files are `~/.midas_hand/config_left_horns_out.yaml` and
 `~/.midas_hand/config.yaml` (legacy right). Override them with
 `--left-hardware-config` and `--right-hardware-config` in Both mode, or
 `--hardware-config` for one hand. Left and paired startup require saved

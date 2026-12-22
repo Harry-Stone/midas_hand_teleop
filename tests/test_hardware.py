@@ -160,3 +160,16 @@ def test_webcam_loop_dispatches_only_current_detections(buses, monkeypatch):
     np.testing.assert_allclose(devices["right"].set_positions.call_args.args[0], -0.232)
     for hand in devices.values():
         hand.shutdown.assert_called_once()
+
+
+def test_legacy_left_mount_cannot_start_either_bus(buses):
+    from pathlib import Path
+    import yaml
+    opts, devices = buses
+    path = Path(opts[opts.index("--left-hardware-config") + 1])
+    data = yaml.safe_load(path.read_text())
+    assert data.pop("mount") == "horns_out_fixed_base_v1"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(SystemExit):
+        demo.parse_args(opts)
+    assert not any(device.mock_calls for device in devices.values())

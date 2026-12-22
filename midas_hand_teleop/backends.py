@@ -154,6 +154,10 @@ class HardwareBackend:
 
         self.side = normalized_side(side)
         self._configure = configure
+        if self.side == "left":
+            from midas_hand_api import config as api_config
+            if getattr(api_config, "LEFT_MOUNT", None) != "horns_out_fixed_base_v1":
+                raise ValueError("Left hardware requires the fixed-base horns-out MIDAS API")
         strict = paired or self.side == "left"
         if not strict and config_path is None and not default_config_path().exists():
             print("No saved MIDAS config. Using zero calibration for right hand.")
