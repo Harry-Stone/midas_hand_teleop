@@ -39,8 +39,13 @@ class MidasTeleopPipeline:
         detector: MediaPipeHandDetector | None = None,
         retargeter: MidasHandRetargeter | None = None,
     ):
-        self.detector = detector or MediaPipeHandDetector()
-        self.retargeter = retargeter or MidasHandRetargeter()
+        side = retargeter.config.side if retargeter else "right"
+        self.detector = detector or MediaPipeHandDetector(hand_type=side)
+        if self.detector.paired and retargeter is None:
+            raise ValueError("Use BimanualTeleopPipeline for Both")
+        self.retargeter = retargeter or MidasHandRetargeter.create(side=self.detector.hand_type)
+        if not self.detector.paired and self.detector.hand_type.lower() != self.retargeter.config.side:
+            raise ValueError("Detector and retargeter sides must match")
 
     def process_rgb(self, rgb: np.ndarray) -> TeleopFrame | None:
         hand_frame = self.detector.detect_rgb(rgb)
@@ -49,11 +54,12 @@ class MidasTeleopPipeline:
         return self.process_landmark_frame(hand_frame)
 
     def process_landmark_frame(self, hand_frame: HandLandmarkFrame) -> TeleopFrame:
-        vectors = self.retargeter.landmarks_to_vectors(hand_frame.landmarks)
+        if hand_frame.robot_hand_type.lower() != self.retargeter.config.side:
+            raise ValueError("Frame routed to the wrong robot hand")
         retargeting = self.retargeter.retarget_landmarks(hand_frame.landmarks)
         return TeleopFrame(
             hand_frame=hand_frame,
-            ref_vectors=vectors,
+            ref_vectors=retargeting.ref_vectors,
             retargeting=retargeting,
         )
 
@@ -66,6 +72,36 @@ class MidasTeleopPipeline:
         """Clear retargeter neutral calibration references."""
 
         self.retargeter.clear_neutral_offsets()
+
+    def close(self) -> None:
+        self.detector.close()
+
+
+class BimanualTeleopPipeline:
+    """One camera inference with independent solvers, filters and neutral poses."""
+
+    def __init__(self, *, detector: MediaPipeHandDetector | None = None, **config):
+        self.detector = detector or MediaPipeHandDetector(hand_type="Both")
+        if not self.detector.paired:
+            raise ValueError("Bimanual teleoperation requires a Both detector")
+        try:
+            self.pipelines = {
+                side: MidasTeleopPipeline(
+                    detector=self.detector,
+                    retargeter=MidasHandRetargeter.create(side=side, **config),
+                )
+                for side in ("left", "right")
+            }
+        except BaseException:
+            if detector is None:
+                self.detector.close()
+            raise
+
+    def process_rgb(self, rgb: np.ndarray) -> dict[str, TeleopFrame]:
+        return {
+            side: self.pipelines[side].process_landmark_frame(frame)
+            for side, frame in self.detector.detect_hands_rgb(rgb).items()
+        }
 
     def close(self) -> None:
         self.detector.close()
